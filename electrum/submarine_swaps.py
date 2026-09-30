@@ -669,6 +669,24 @@ class SwapManager(Logger):
                 # for testing: do not create claim tx
                 return
 
+        # A reverse swap (server POV) may only be claimed once the client
+        # registered a hold invoice via addswapinvoice: the marker is the
+        # wallet-persisted invoice (server_add_swap_invoice -> save_invoice),
+        # which survives both the payment and daemon restarts. A funded
+        # lockup with no registered invoice is an abandoned swap: stay
+        # hands-off so the client recovers via the refund branch at locktime.
+        # (is_reverse is POV-relative: a CLIENT-side reverse swap legitimately
+        # claims with a preimage it obtained by paying — no invoice of ours
+        # exists — so the gate applies to the server only.)
+        if self.is_server and swap.is_reverse \
+                and self.wallet.get_invoice(swap.payment_hash.hex()) is None:
+            if not getattr(swap, '_claim_gated_unregistered', False):
+                swap._claim_gated_unregistered = True
+                self.logger.warning(
+                    f'claim gated: lockup funded but invoice never registered '
+                    f'{swap.lockup_address} (abandoned swap) — staying refundable')
+            return
+
         if spent_height is not None and spent_height > TX_HEIGHT_UNCONFIRMED:
             return  # already claimed or refunded
         txin, locktime = self.create_claim_txin(txin=txin, swap=swap)

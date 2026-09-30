@@ -884,3 +884,92 @@ class TestSwapServerPlugin(ElectrumTestCase):
 
         self.assertFalse(sm.is_server)
         self.assertIsNone(sm.http_server)
+
+
+class TestReverseSwapClaimGate(ElectrumTestCase):
+    """A funded reverse-swap lockup whose invoice was never registered
+    (no addswapinvoice ever arrived) must not be claimed: the client
+    recovers via the refund branch at locktime instead. A registered
+    swap must pass the gate and reach claim construction."""
+
+    def setUp(self):
+        super().setUp()
+        self.config = SimpleConfig({'electrum_path': self.electrum_path})
+
+    def make_swap_manager(self) -> SwapManager:
+        wallet = mock.MagicMock()
+        wallet.config = self.config
+        wallet.db.get_dict.return_value = {}
+        return SwapManager(wallet=wallet, lnworker=mock.MagicMock())
+
+    def _funded_reverse_swap(self, sm):
+        sm.network = mock.Mock()
+        sm.network.get_local_height.return_value = 1_000
+        sm.network.config.TEST_SWAPSERVER_REFUND = False
+        sm.lnwatcher = mock.Mock()
+        sm.lnwatcher.adb.is_up_to_date.return_value = True
+        preimage = sha256(b'claim-gate-test-preimage')
+        utxo = mock.Mock(
+            block_height=800, spent_height=None, spent_txid=None,
+            prevout=TxOutpoint(txid=sha256(b'claim-gate-funding'), out_idx=0),
+        )
+        utxo.value_sats.return_value = 99_000
+        sm.lnwatcher.adb.get_addr_outputs.return_value = {utxo.prevout: utxo}
+        swap = SwapData(
+            is_reverse=True,
+            locktime=1_200,
+            onchain_amount=99_000,
+            lightning_amount=99_000,
+            redeem_script=bytes(34),
+            preimage=preimage,
+            prepay_hash=None,
+            privkey=bytes(32),
+            lockup_address='tb1qlq7cvtd9vhgu7g5t49t7q0fxedax7a6k3yd5wv',
+            claim_to_output=None,
+            funding_txid=None,
+            spending_txid=None,
+            is_redeemed=False,
+        )
+        swap._payment_hash = sha256(preimage)
+        return swap
+
+    async def test_unregistered_lockup_not_claimed(self):
+        sm = self.make_swap_manager()
+        sm.is_server = True
+        sm.wallet.get_invoice.return_value = None
+        swap = self._funded_reverse_swap(sm)
+        with mock.patch.object(sm, 'create_claim_txin') as claim, \
+                mock.patch.object(sm.logger, 'warning') as warning:
+            await sm._claim_swap(swap)
+            await sm._claim_swap(swap)
+        claim.assert_not_called()
+        self.assertEqual(1, warning.call_count)
+        self.assertIn('invoice never registered', warning.call_args.args[0])
+
+    async def test_registered_lockup_reaches_claim_construction(self):
+        class _PassedGate(Exception):
+            pass
+
+        sm = self.make_swap_manager()
+        sm.is_server = True
+        sm.wallet.get_invoice.return_value = mock.sentinel.registered_invoice
+        swap = self._funded_reverse_swap(sm)
+        with mock.patch.object(sm, 'create_claim_txin',
+                               side_effect=_PassedGate):
+            with self.assertRaises(_PassedGate):
+                await sm._claim_swap(swap)
+
+    async def test_client_side_reverse_swap_is_not_gated(self):
+        """A client claims its own reverse swap with a preimage it paid for;
+        no invoice of ours exists and none is required (the stock
+        TestSwapClaim suite exercises this end-to-end)."""
+        class _PassedGate(Exception):
+            pass
+
+        sm = self.make_swap_manager()
+        sm.wallet.get_invoice.return_value = None
+        swap = self._funded_reverse_swap(sm)
+        with mock.patch.object(sm, 'create_claim_txin',
+                               side_effect=_PassedGate):
+            with self.assertRaises(_PassedGate):
+                await sm._claim_swap(swap)
